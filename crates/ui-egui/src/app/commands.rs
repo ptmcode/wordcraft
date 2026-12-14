@@ -378,6 +378,7 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
+        let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -435,12 +436,21 @@ impl WordApp {
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
         }
-        self.after_command(id);
+        self.after_command(id, r.is_ok() && stroke_history_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
         }
         r
+    }
+
+    fn stroke_history_keeps_view(&self, id: &str, params: &Value) -> bool {
+        match id {
+            "edit.undo" => self.session.stroke_undo_keeps_selection(),
+            "edit.undoTo" if wordcraft_engine::p::u64(params, "count") == Some(1) => self.session.stroke_undo_keeps_selection(),
+            "edit.redo" => self.session.stroke_redo_keeps_selection(),
+            _ => false,
+        }
     }
 
     /// Web: store a font added from bytes, or forget the removed ones ([`Services::store_font`]).
@@ -534,7 +544,7 @@ impl WordApp {
         }
     }
 
-    fn after_command(&mut self, id: &str) {
+    fn after_command(&mut self, id: &str, history_keeps_view: bool) {
         self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         if id == "view.outline" {
             self.ui.nav_tab = "headings".into();
@@ -572,7 +582,11 @@ impl WordApp {
                 | "file.share"
                 | "file.options"
         );
-        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed()) || id == "select.all" || self.canvas.keep_view {
+        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
+            || id == "select.all"
+            || self.canvas.keep_view
+            || history_keeps_view
+        {
             self.canvas.scroll_to_caret = false;
         } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
             self.canvas.scroll_to_caret = true;
@@ -724,14 +738,18 @@ impl WordApp {
                 json!({"tab": self.ui.tab})
             }
             "ui.backstage" => {
+                let pg = s("page");
+                if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
+                    return Some(self.close_document(p));
+                }
                 self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
-                if let Some(pg) = s("page") {
-                    self.ui.backstage_page = pg.into();
+                if let Some(pg) = pg.filter(|p| *p != "close") {
+                    crate::backstage::go_to_page(self, pg);
                 }
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();
                 }
-                json!({"backstage": self.ui.backstage})
+                json!({"backstage": self.ui.backstage, "page": self.ui.backstage_page})
             }
             "ui.dialog" if s("name") == Some("colors") => {
                 // The font colour's More Colors… (#606); `tab`: standard or custom.
@@ -1458,6 +1476,9 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
 /// User commands that close the shown document: Close. New, Open, restoring a recovered copy,
 /// Envelopes, Labels, Finish & Merge and Print Documents open their document beside it (Open and restoring
 /// replace only an untouched blank document, which has nothing to lose).
-pub(crate) fn discards_document(id: &str, _params: &Value) -> bool {
+pub(crate) fn discards_document(id: &str, params: &Value) -> bool {
     id == "file.close"
+        || (id == "ui.backstage"
+            && params.get("page").and_then(Value::as_str) == Some("close")
+            && params.get("value").and_then(Value::as_bool) != Some(false))
 }
