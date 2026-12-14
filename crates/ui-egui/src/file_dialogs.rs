@@ -559,9 +559,22 @@ impl WordApp {
         }
     }
 
-    /// Ask where to save, then save there (File › Save As).
+    /// File › Save As › Browse uses the host's save path.
     pub fn save_as_dialog(&mut self) {
-        let _ = self.save_as(AfterSave::Nothing);
+        if !self.browser_saves() {
+            let _ = self.save_as(AfterSave::Nothing);
+            return;
+        }
+
+        // The browser's picker needs the document bytes with the request.
+        match self.run("file.saveAs", json!({})) {
+            Ok(_) => {
+                self.clear_save_as_error();
+                self.ui.backstage = false;
+                self.canvas.focus_page_after_pass();
+            }
+            Err(error) => self.fail_save_as(&error),
+        }
     }
 
     /// A plain Save As (Backstage's Browse…, AutoSave) failed to write: say so on the status bar,
@@ -701,8 +714,12 @@ impl WordApp {
 
     /// Request loading local system installed fonts (web: queryLocalFonts).
     pub(crate) fn load_system_fonts(&mut self) {
-        if let Some(f) = &self.services.load_system_fonts {
-            f();
+        if let Some(load) = &self.services.load_system_fonts {
+            use wordcraft_engine::cmd::font::{font_key, missing_fonts};
+
+            let layout = self.session.layout();
+            let preferred = missing_fonts(&self.session.doc, &layout).into_iter().map(|missing| font_key(&missing.font)).collect();
+            load(preferred);
         } else {
             self.status(tl!("All system fonts are already available."));
         }
